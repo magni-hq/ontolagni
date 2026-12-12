@@ -59,7 +59,23 @@ def dump_jsonl(nodes) -> bytes:
 
 
 # ----------------------------------------------------------------------------------------------- targets
-class S3Target:
+
+def _read(p):
+    with open(p, "rb") as f:
+        return f.read()
+
+class _Target:
+    def close(self):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
+class S3Target(_Target):
     def __init__(self, url: str):
         import boto3
         rest = url[5:].rstrip("/")
@@ -96,7 +112,7 @@ class S3Target:
         return out
 
 
-class DirTarget:
+class DirTarget(_Target):
     """Local dir: the same protocol, with an exclusive flock instead of If-Match."""
     def __init__(self, d: str):
         self.d = d
@@ -105,11 +121,14 @@ class DirTarget:
         self._lk = open(os.path.join(d, ".publish.lock"), "w")
         fcntl.flock(self._lk, fcntl.LOCK_EX)
 
+    def close(self):
+        self._lk.close()
+
     def get(self, key):
         p = os.path.join(self.d, key)
         if not os.path.exists(p):
             return None, None
-        b = open(p, "rb").read()
+        b = _read(p)
         return b, str(os.stat(p).st_mtime_ns)
 
     def put(self, key, data, if_match=None, if_none_match=False):
@@ -123,7 +142,7 @@ class DirTarget:
 
     def overlays(self):
         od = os.path.join(self.d, "overlays")
-        return {f[:-6]: read_jsonl(open(os.path.join(od, f), "rb").read()) for f in sorted(os.listdir(od)) if f.endswith(".jsonl")}
+        return {f[:-6]: read_jsonl(_read(os.path.join(od, f))) for f in sorted(os.listdir(od)) if f.endswith(".jsonl")}
 
 
 def target(dest: str):
@@ -135,8 +154,12 @@ def publish(dest: str, nodes: list[dict] | None = None, meta: dict | None = None
             render_docs: bool = True, tries: int = 12) -> dict:
     """nodes/meta: a fresh build to publish (None: keep the published nodes, e.g. for an overlay-only publish).
     overlay: (name, nodes) written to overlays/<name>.jsonl first."""
+    with target(dest) as t:
+        return _publish(t, nodes, meta, overlay, render_docs, tries)
+
+
+def _publish(t, nodes, meta, overlay, render_docs, tries):
     from .build import carry
-    t = target(dest)
     if overlay:
         name, ons = overlay
         t.put(f"overlays/{name}.jsonl", dump_jsonl(ons))
@@ -174,7 +197,7 @@ def _render_and_put(t, nodes, meta):
         for rel in ("AGENT.md", "ONTOLOGY.md", "agent_index.json", "wiki/index.html"):
             p = os.path.join(d, rel)
             if os.path.exists(p):
-                t.put(rel, open(p, "rb").read())
+                t.put(rel, _read(p))
 
 
 def publish_all(dests: list[str], nodes=None, meta=None, overlay=None, render_docs=True) -> dict:
@@ -187,7 +210,8 @@ def publish_all(dests: list[str], nodes=None, meta=None, overlay=None, render_do
     res = {}
     def once(d, ns, m, ov):
         r = publish(d, nodes=ns, meta=m, overlay=ov, render_docs=render_docs)
-        cur = read_jsonl(target(d).get("ontology.jsonl")[0]); cm = json.loads(target(d).get("meta.json")[0] or b"{}")
+        with target(d) as t:
+            cur = read_jsonl(t.get("ontology.jsonl")[0]); cm = json.loads(t.get("meta.json")[0] or b"{}")
         res[d] = r["nodes"]
         return cur, cm
     cur, cm = once(dests[0], nodes, meta, overlay)
@@ -211,9 +235,10 @@ def dests_from(args_to) -> list[str]:
 
 def pull(dest: str, out_dir: str):
     """Copy the published ontology.jsonl + meta.json into a local ontology dir (for queries)."""
-    t = target(dest)
     os.makedirs(out_dir, exist_ok=True)
-    for k in ("ontology.jsonl", "meta.json"):
-        b, _ = t.get(k)
-        if b is not None:
-            open(os.path.join(out_dir, k), "wb").write(b)
+    with target(dest) as t:
+        for k in ("ontology.jsonl", "meta.json"):
+            b, _ = t.get(k)
+            if b is not None:
+                with open(os.path.join(out_dir, k), "wb") as f:
+                    f.write(b)

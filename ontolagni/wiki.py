@@ -28,7 +28,8 @@ def build_wiki(nodes, meta, out_dir, store_label=""):
     data = {"meta": {k: meta.get(k) for k in ("files", "nodes", "catalog_digest", "schema")}, "store": store_label or meta.get("store", ""),
             "nodes": slim}
     blob = json.dumps(data, separators=(",", ":")).replace("</", "<\\/")
-    open(os.path.join(out_dir, "index.html"), "w").write(PAGE.replace("__DATA__", blob))
+    with open(os.path.join(out_dir, "index.html"), "w") as f:
+        f.write(PAGE.replace("__DATA__", blob))
     return len(slim)
 
 

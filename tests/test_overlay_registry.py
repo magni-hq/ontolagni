@@ -1,4 +1,4 @@
-import json, os, threading
+import json, os, pathlib, threading
 from ontolagni.build import build, carry
 from ontolagni.publish import publish, apply_overlays, read_jsonl
 from ontolagni.access import box_nodes, merge_registry, skill_annotations
@@ -38,10 +38,10 @@ def test_overlays_survive_rebuilds_and_concurrency(tmp_path):
     [t.start() for t in ts]; [t.join() for t in ts]
     assert not errs
     publish(dest, nodes=nodes, meta=meta, render_docs=False)  # a full rebuild that knows nothing about overlays
-    ids = {n["id"] for n in read_jsonl(open(os.path.join(dest, "ontology.jsonl"), "rb").read())}
+    ids = {n["id"] for n in read_jsonl(pathlib.Path(os.path.join(dest, "ontology.jsonl")).read_bytes())}
     assert all(f"{n}/n{i}" in ids for n in ("policy", "rsi", "pb") for i in range(5))
     publish(dest, overlay=("rsi", [{"id": "rsi/n0", "summary": "x"}]), render_docs=False)  # an overlay shrinking its own set
-    ids = {n["id"] for n in read_jsonl(open(os.path.join(dest, "ontology.jsonl"), "rb").read())}
+    ids = {n["id"] for n in read_jsonl(pathlib.Path(os.path.join(dest, "ontology.jsonl")).read_bytes())}
     assert "rsi/n0" in ids and "rsi/n1" not in ids and "policy/n4" in ids
 
 
@@ -50,7 +50,7 @@ def test_policy_banner(tmp_path):
     nodes, meta = build(CAT)
     nodes = apply_overlays(nodes, {"policy": [{"id": "policy/cost-first", "summary": "spend the least money possible"}]})
     render(nodes, meta, str(tmp_path))
-    a = open(tmp_path / "AGENT.md").read()
+    a = (tmp_path / "AGENT.md").read_text()
     assert a.index("policy/cost-first") < a.index("1. `ontolagni find")
 
 
@@ -60,6 +60,19 @@ def test_publish_all_converges_canonical_and_mirror(tmp_path):
     nodes, meta = build(CAT)
     publish(b, nodes=nodes, meta=meta, overlay=("mirror-only", [{"id": "rsi/m", "summary": "only on the mirror"}]), render_docs=False)
     r = publish_all([a, b], nodes=nodes, meta=meta, overlay=("pol", [{"id": "policy/x", "summary": "p"}]), render_docs=False)
-    ia = {n["id"] for n in read_jsonl(open(os.path.join(a, "ontology.jsonl"), "rb").read())}
-    ib = {n["id"] for n in read_jsonl(open(os.path.join(b, "ontology.jsonl"), "rb").read())}
+    ia = {n["id"] for n in read_jsonl(pathlib.Path(os.path.join(a, "ontology.jsonl")).read_bytes())}
+    ib = {n["id"] for n in read_jsonl(pathlib.Path(os.path.join(b, "ontology.jsonl")).read_bytes())}
     assert ia == ib and {"rsi/m", "policy/x"} <= ia and r["nodes"][a] == r["nodes"][b]
+
+
+def test_publish_pull_render_leave_no_open_files(tmp_path):
+    import warnings
+    from ontolagni.publish import publish_all, pull
+    nodes, meta = build(CAT)
+    a, b = str(tmp_path / "a"), str(tmp_path / "b")
+    with warnings.catch_warnings(record=True) as w:
+        warnings.simplefilter("always", ResourceWarning)
+        publish_all([a, b], nodes=nodes, meta=meta)
+        pull(a, str(tmp_path / "local"))
+    assert [str(x.message) for x in w if issubclass(x.category, ResourceWarning)] == []
+    assert sorted(os.listdir(tmp_path / "local")) == ["meta.json", "ontology.jsonl"]

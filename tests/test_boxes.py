@@ -33,7 +33,7 @@ def test_boxes_and_render(tmp_path):
     assert verify(o, cat)["ok"]
     render(nodes, meta, str(tmp_path / "r"), "s3://x")
     assert "tenpct-g1" in (tmp_path / "r" / "ONTOLOGY.md").read_text()
-    assert "boxes" in json.load(open(tmp_path / "r" / "agent_index.json"))
+    assert "boxes" in json.loads((tmp_path / "r" / "agent_index.json").read_text())
 
 
 def test_blob_pointer_counts_real_size():

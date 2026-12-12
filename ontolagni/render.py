@@ -75,7 +75,8 @@ def render(nodes, meta, out_dir, store_label=""):
               "| | skill | variants | installs to | what |", "|---|---|---:|---|---|"]
         for n in skills:
             L.append(f"| {'U' if n.get('user_installed') else ''} | `{n['skill']}` | {len(n.get('variants', []))} | {n.get('installs_to','')} | {(n.get('summary') or '').replace('|', '/')[:140]} |")
-    open(os.path.join(out_dir, "ONTOLOGY.md"), "w").write("\n".join(L) + "\n")
+    with open(os.path.join(out_dir, "ONTOLOGY.md"), "w") as f:
+        f.write("\n".join(L) + "\n")
 
     st_ = store_label or meta.get("store") or ""
     setup = (st_.rsplit("/", 1)[0] + "/setup") if st_.startswith("s3://") else "<bucket>/setup"
@@ -93,7 +94,8 @@ Layout: repos/<project>/..  traces/<source>/..  config/..  skills/<name>/<varian
 Secrets were redacted at ingest as `[REDACTED:*]`; skipped files are listed in config/ingest-skips.jsonl.
 `ontolagni verify <catalog.jsonl>` proves this ontology matches the store.
 """
-    open(os.path.join(out_dir, "AGENT.md"), "w").write(agent_md)
+    with open(os.path.join(out_dir, "AGENT.md"), "w") as f:
+        f.write(agent_md)
     idx = {"schema": meta["schema"], "store": store_label or meta.get("store"), "catalog_digest": meta["catalog_digest"],
            "files": meta["files"],
            "roots": {r["id"]: {"files": r["files"], "bytes": r["bytes"]} for r in roots},
@@ -103,4 +105,5 @@ Secrets were redacted at ingest as `[REDACTED:*]`; skipped files are listed in c
            "skills": {n["skill"]: {k: n[k] for k in ("summary", "installs_to", "user_installed", "variant", "readme") if k in n} for n in skills},
            "recipes": {"find": "ontolagni find <words>", "plan": "tracedb plan <path>", "read": "tracedb get <path> --head 4096",
                        "grep": "tracedb search \"<words>\" --prefix <p>", "box": "ontolagni find <alias> --kind box", "skills": "ontolagni find skills", "new_machine": f"aws s3 cp {setup}/SETUP.md -"}}
-    json.dump(idx, open(os.path.join(out_dir, "agent_index.json"), "w"), indent=1, sort_keys=True)
+    with open(os.path.join(out_dir, "agent_index.json"), "w") as f:
+        json.dump(idx, f, indent=1, sort_keys=True)

@@ -1,4 +1,4 @@
-import ast, glob, hashlib, json, os, subprocess, sys, time
+import ast, glob, hashlib, json, os, pathlib, subprocess, sys, time
 import pytest
 from ontolagni import build, write, Onto, verify
 
@@ -34,7 +34,7 @@ def test_siloed_no_store_imports():
     """ontolagni never imports the store (traceDB); everything else is stdlib, plus lazily imported optional deps."""
     bad = []
     for f in glob.glob(f"{ROOT}/ontolagni/*.py"):
-        tree = ast.parse(open(f).read())
+        tree = ast.parse(pathlib.Path(f).read_text())
         top = set(map(id, tree.body))
         for n in ast.walk(tree):
             mods = [a.name for a in n.names] if isinstance(n, ast.Import) else \
@@ -133,7 +133,7 @@ def test_profile_fields_flow_to_nodes_and_agent_index(tmp_path):
     p = next(n for n in nodes if n["id"] == "repos/p")
     assert p["mtime_min"] == 1_700_000_000 and p["mtime_max"] == 1_700_900_000 and p["status"] == ["works"] and p["weekly"]
     render(nodes, meta, str(tmp_path))
-    ai = json.load(open(tmp_path / "agent_index.json"))["projects"]["repos/p"]
+    ai = json.loads((tmp_path / "agent_index.json").read_text())["projects"]["repos/p"]
     assert ai["status"] == ["works"] and ai["metrics"] == ["10 tok/s"] and ai["mtime_max"] == 1_700_900_000
 
 

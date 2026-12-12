@@ -1,6 +1,6 @@
 """Query the ontology. Loads one small JSONL; everything in-memory; no network."""
 from __future__ import annotations
-import difflib, hashlib, json, math, os, pickle, re
+import difflib, gc, hashlib, json, math, os, pickle, re
 from bisect import bisect_left
 from collections import defaultdict
 
@@ -88,7 +88,13 @@ class Onto:
         if cache:
             try:
                 with open(cache, "rb") as f:
-                    self.__dict__.update(pickle.load(f))
+                    was = gc.isenabled()  # the load makes ~10^6 containers: collector passes during it cost ~30% of it
+                    gc.disable()
+                    try:
+                        self.__dict__.update(pickle.load(f))
+                    finally:
+                        if was:
+                            gc.enable()
                 return
             except Exception:
                 pass

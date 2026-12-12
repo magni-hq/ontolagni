@@ -154,3 +154,47 @@ def test_ui_and_usage_words_find_each_other(tmp_path):
     for q in ("visualization", "dashboard", "viz"):
         assert o.find(q)[0]["id"] == "ops/rsi-vis", q
     assert o.find("claude spend")[0]["id"] == "rsi/usage"
+
+
+class _GcState:  # unpickles to gc.isenabled() as it is DURING the cache load
+    def __reduce__(self):
+        import gc
+        return (gc.isenabled, ())
+
+
+def _cache_with(tmp_path, monkeypatch, meta):
+    import pickle
+    nodes, m = build([json.dumps({"path": "logs/a/x.log", "sha": "0" * 64, "size": 1})]); write(nodes, m, str(tmp_path))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    monkeypatch.setenv("ONTOLAGNI_CACHE", "1")
+    p = Onto._cache_path(str(tmp_path))
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p, "wb") as f:
+        f.write(meta if isinstance(meta, bytes) else pickle.dumps({"meta": meta}))
+
+
+def test_cache_load_runs_with_gc_off_and_restores_it(tmp_path, monkeypatch):
+    import gc
+    _cache_with(tmp_path, monkeypatch, _GcState())
+    assert gc.isenabled()
+    assert Onto(str(tmp_path)).meta is False
+    assert gc.isenabled() is True
+
+
+def test_cache_load_leaves_a_callers_disabled_gc_disabled(tmp_path, monkeypatch):
+    import gc
+    _cache_with(tmp_path, monkeypatch, _GcState())
+    gc.disable()
+    try:
+        assert Onto(str(tmp_path)).meta is False
+        assert gc.isenabled() is False
+    finally:
+        gc.enable()
+
+
+def test_corrupt_cache_rebuilds_and_restores_gc(tmp_path, monkeypatch):
+    import gc
+    _cache_with(tmp_path, monkeypatch, b"not a pickle")
+    o = Onto(str(tmp_path))
+    assert gc.isenabled() is True
+    assert sorted(o.nodes) == ["logs", "logs/a"]  # rebuilt from ontology.jsonl

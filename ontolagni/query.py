@@ -106,10 +106,17 @@ class Onto:
                 with open(tmp, "wb") as f:
                     pickle.dump({k: getattr(self, k) for k in self._CACHED}, f, protocol=pickle.HIGHEST_PROTOCOL)
                 os.replace(tmp, cache)
-                for old in os.listdir(os.path.dirname(cache)):  # drop caches of older ontology versions
-                    if old.startswith(os.path.basename(cache).split("-")[0]) and old != os.path.basename(cache):
+                # Only prune published versions. Other writers may still be
+                # filling a .pkl.<pid> for this or the next generation.
+                root, name = os.path.split(cache)
+                published = re.compile(name.split("-")[0] + r"-[0-9a-f]{12}\.pkl")
+                candidates = os.listdir(root)
+                if self._cache_path(dir_) != cache:
+                    return  # a newer generation now owns pruning
+                for old in candidates:
+                    if old != name and published.fullmatch(old):
                         try:
-                            os.remove(os.path.join(os.path.dirname(cache), old))
+                            os.remove(os.path.join(root, old))
                         except OSError:
                             pass
             except OSError:

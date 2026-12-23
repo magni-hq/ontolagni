@@ -198,3 +198,28 @@ def test_corrupt_cache_rebuilds_and_restores_gc(tmp_path, monkeypatch):
     o = Onto(str(tmp_path))
     assert gc.isenabled() is True
     assert sorted(o.nodes) == ["logs", "logs/a"]  # rebuilt from ontology.jsonl
+
+
+def test_cache_pruning_preserves_other_writers(tmp_path, monkeypatch):
+    _cache_with(tmp_path, monkeypatch, b"not a pickle")
+    dest = pathlib.Path(Onto._cache_path(str(tmp_path)))
+    prefix = dest.name.split("-")[0]
+    old = dest.with_name(prefix + "-aaaaaaaaaaaa.pkl")
+    keep = [dest.with_name(dest.name + ".9999999"), old.with_suffix(".pkl.9999999"),
+            old.with_name(prefix + "-notes.pkl"), old.with_name("bbbbbbbbbb-aaaaaaaaaaaa.pkl")]
+    for path in [old, *keep]:
+        path.write_bytes(b"pending")
+    Onto(str(tmp_path))
+    assert dest.exists() and not old.exists()
+    assert all(path.read_bytes() == b"pending" for path in keep)
+
+
+def test_old_writer_does_not_prune_new_generation(tmp_path, monkeypatch):
+    _cache_with(tmp_path, monkeypatch, b"not a pickle")
+    dest = pathlib.Path(Onto._cache_path(str(tmp_path)))
+    newer = dest.with_name(dest.name.split("-")[0] + "-bbbbbbbbbbbb.pkl")
+    newer.write_bytes(b"new generation")
+    keys = iter([str(dest), str(newer)])
+    monkeypatch.setattr(Onto, "_cache_path", staticmethod(lambda _: next(keys)))
+    Onto(str(tmp_path))
+    assert newer.read_bytes() == b"new generation"

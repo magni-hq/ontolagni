@@ -223,3 +223,31 @@ def test_old_writer_does_not_prune_new_generation(tmp_path, monkeypatch):
     monkeypatch.setattr(Onto, "_cache_path", staticmethod(lambda _: next(keys)))
     Onto(str(tmp_path))
     assert newer.read_bytes() == b"new generation"
+
+
+def test_concurrent_cache_misses_write_once(tmp_path, monkeypatch):
+    import pickle
+    _cache_with(tmp_path, monkeypatch, b"broken")
+    original = pickle.dump
+    calls = []
+    def overlap(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            assert sorted(Onto(str(tmp_path)).nodes) == ["logs", "logs/a"]
+        return original(*args, **kwargs)
+    monkeypatch.setattr(pickle, "dump", overlap)
+    Onto(str(tmp_path))
+    assert len(calls) == 1
+
+
+def test_peer_published_during_build(tmp_path, monkeypatch):
+    _cache_with(tmp_path, monkeypatch, b"broken")
+    dest = pathlib.Path(Onto._cache_path(str(tmp_path)))
+    dest.unlink()
+    build = Onto._build
+    def race(self, directory):
+        build(self, directory)
+        dest.write_bytes(b"peer publication")
+    monkeypatch.setattr(Onto, "_build", race)
+    assert sorted(Onto(str(tmp_path)).nodes) == ["logs", "logs/a"]
+    assert dest.read_bytes() == b"peer publication"

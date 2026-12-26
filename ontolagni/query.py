@@ -85,9 +85,11 @@ class Onto:
     def __init__(self, dir_: str):
         self.dir = dir_
         cache = self._cache_path(dir_)
+        observed = None
         if cache:
             try:
                 with open(cache, "rb") as f:
+                    observed = os.fstat(f.fileno())
                     was = gc.isenabled()  # the load makes ~10^6 containers: collector passes during it cost ~30% of it
                     gc.disable()
                     try:
@@ -102,13 +104,34 @@ class Onto:
         if cache:  # building parses ~17k nodes (1-2 s); the pickle loads in a fraction of that
             try:
                 os.makedirs(os.path.dirname(cache), exist_ok=True)
-                tmp = f"{cache}.{os.getpid()}"
-                with open(tmp, "wb") as f:
-                    pickle.dump({k: getattr(self, k) for k in self._CACHED}, f, protocol=pickle.HIGHEST_PROTOCOL)
-                os.replace(tmp, cache)
+                # A cache miss already has its answer. Never queue behind another
+                # serializer or overwrite a peer's repair of a broken pickle.
+                import fcntl
+                root, name = os.path.split(cache)
+                lock = os.path.join(root, "." + name.split("-")[0] + ".lock")
+                with open(lock, "a") as guard:
+                    fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    try:
+                        current = os.stat(cache)
+                    except FileNotFoundError:
+                        pass
+                    else:
+                        if observed is None or not os.path.samestat(observed, current):
+                            return
+                    tmp = f"{cache}.{os.getpid()}"
+                    pending = open(tmp, "xb")
+                    try:
+                        with pending as f:
+                            pickle.dump({k: getattr(self, k) for k in self._CACHED}, f, protocol=pickle.HIGHEST_PROTOCOL)
+                        os.replace(tmp, cache)
+                    except BaseException:
+                        try:
+                            os.unlink(tmp)
+                        except OSError:
+                            pass
+                        raise
                 # Only prune published versions. Other writers may still be
                 # filling a .pkl.<pid> for this or the next generation.
-                root, name = os.path.split(cache)
                 published = re.compile(name.split("-")[0] + r"-[0-9a-f]{12}\.pkl")
                 candidates = os.listdir(root)
                 if self._cache_path(dir_) != cache:
@@ -119,7 +142,7 @@ class Onto:
                             os.remove(os.path.join(root, old))
                         except OSError:
                             pass
-            except OSError:
+            except (ImportError, OSError):
                 pass
 
     @staticmethod

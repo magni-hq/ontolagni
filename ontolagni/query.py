@@ -1,6 +1,6 @@
 """Query the ontology. Loads one small JSONL; everything in-memory; no network."""
 from __future__ import annotations
-import difflib, gc, hashlib, json, math, os, pickle, re
+import difflib, gc, hashlib, heapq, json, math, os, pickle, re
 from bisect import bisect_left
 from collections import defaultdict
 
@@ -260,10 +260,33 @@ class Onto:
             if len(w) >= 5:
                 cands = [v for L in range(len(w) - 2, len(w) + 3) for v in self._by_len().get((w[0], L), ())]
                 out += [(c, 1.0) for c in difflib.get_close_matches(w, cands, n=2, cutoff=0.84) if c != w]
-        inside = [v for v in self._vocab if w in v and not v.startswith(w) and v != w and self._joined(v, w)]
-        if 0 < len(inside) <= 200:  # a word inside a few ids; skip near-universal fragments
+        blob = self._vocab_text()
+        lw = len(w)
+        pos = 1
+        inside = []
+        while (pos := blob.find(w, pos)) >= 0:
+            if blob[pos - 1] == "\n":
+                pos = blob.find("\n", pos + lw) + 1
+                continue
+            start = blob.rfind("\n", 0, pos) + 1
+            end = blob.find("\n", pos + lw)
+            v = blob[start:end]
+            if self._joined(v, w):
+                inside.append(v)
+                if len(inside) > 200:
+                    inside = []
+                    break
+            pos = end + 1
+        if inside:  # a word inside a few ids; skip near-universal fragments
             out += [(v, 0.5) for v in inside[:48]]
         return out
+
+    def _vocab_text(self) -> str:
+        """Newline-delimited vocabulary for C-speed substring search in _repair; built lazily, not cached."""
+        b = getattr(self, "_vblob", None)
+        if b is None:
+            b = self._vblob = "\n" + "\n".join(self._vocab) + "\n"
+        return b
 
     def _joined(self, v: str, w: str) -> bool:
         """v is w joined to other index words ("kv" + "cache"), not a longer word that merely contains w
@@ -287,8 +310,12 @@ class Onto:
         q_raw = text.strip().lower()
         terms, words = self._parse(text)
         N = len(self.nodes)
-        scores: dict[str, float] = defaultdict(float)
-        hit_terms: dict[str, set] = defaultdict(set)
+        scores: dict[str, float] = {}
+        hit_mask: dict[str, int] = {}
+        scores_get = scores.get
+        mask_get = hit_mask.get
+        term_bits: dict[str, int] = {}
+        next_bit = 1
         want_kind = {ROOT_WORDS[w] for w in words if w in ROOT_WORDS}
         nterms = 0
         multi = len(words) > 1
@@ -309,35 +336,41 @@ class Onto:
             idf = math.log(1 + (N - len(post) + .5) / (len(post) + .5))
             k = tw * idf
             if weight >= 1.0:
+                bit = term_bits.get(term)
+                if bit is None:
+                    bit = next_bit
+                    term_bits[term] = bit
+                    next_bit <<= 1
                 for i, c in post:
-                    scores[i] += k * c
-                    hit_terms[i].add(term)
+                    scores[i] = scores_get(i, 0.0) + k * c
+                    hit_mask[i] = mask_get(i, 0) | bit
             else:
                 for i, c in post:
-                    scores[i] += k * c
+                    scores[i] = scores_get(i, 0.0) + k * c
         pool = scores if (terms or q_raw) else {i: 0.0 for i in self.nodes}
-        if not terms and not q_raw:
-            pool = {i: 0.0 for i in self.nodes}
         out = []
         inv_nterms = 1.0 / max(nterms, 1)
+        nodes = self.nodes
+        sz = self._sz
+        camp_pfx = campaign.rstrip("/") + "/" if campaign else None
         for i, s in pool.items():
-            n = self.nodes[i]
+            n = nodes[i]
             if kind and n.get("kind") != kind: continue
             if model and n.get("model") != model: continue
             if chip and n.get("chip") != chip: continue
-            if campaign and not (i == campaign or i.startswith(campaign.rstrip("/") + "/")): continue
-            if depth and n["depth"] != depth: continue
-            if not depth and n["depth"] == 1: continue  # roots are navigation, not answers
+            if campaign and not (i == campaign or i.startswith(camp_pfx)): continue
+            d = n["depth"]
+            if depth and d != depth: continue
+            if not depth and d == 1: continue  # roots are navigation, not answers
             if s > 0:
-                cov = len(hit_terms[i]) * inv_nterms
-                s *= (0.4 + 0.6 * cov * cov) * self._sz[i]  # coordination (explain the whole query) x size sanity
+                cov = mask_get(i, 0).bit_count() * inv_nterms
+                s *= (0.4 + 0.6 * cov * cov) * sz[i]  # coordination (explain the whole query) x size sanity
                 if want_kind and n.get("kind") in want_kind:
                     s *= 1.3
                 if n.get("kind") == "ops":
                     s *= 1.6  # ops pages are the curated "how/where is X" answers: they beat a raw path match
-            out.append((-s, n["depth"], i))
-        out.sort()
-        out = out[:max(limit, 40)]
+            out.append((-s, d, i))
+        out = heapq.nsmallest(max(limit, 40), out)
         if words or "/" in q_raw:  # exact-id / full-path-coverage boosts, only for the shortlist
             qp = q_raw.strip("/")
             nw = len(words)

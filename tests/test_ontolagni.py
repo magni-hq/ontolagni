@@ -198,3 +198,82 @@ def test_corrupt_cache_rebuilds_and_restores_gc(tmp_path, monkeypatch):
     o = Onto(str(tmp_path))
     assert gc.isenabled() is True
     assert sorted(o.nodes) == ["logs", "logs/a"]  # rebuilt from ontology.jsonl
+
+
+def test_repair_inside_matches_joined_and_respects_200_cutoff(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    paths = [
+        "logs/kv/a.log", "logs/box/a.log", "logs/cache/a.log",
+        "logs/kvcache/a.log", "logs/kvcachebox/a.log",
+        "logs/cachebox/a.log", "logs/cachecache/a.log", "logs/xcachecache/a.log",
+        "logs/zzcache/a.log",
+    ]
+    L = [json.dumps({"path": p, "sha": hashlib.sha256(p.encode()).hexdigest(), "size": 10}) for p in paths]
+    nodes, meta = build(L)
+    write(nodes, meta, str(tmp_path))
+    o = Onto(str(tmp_path))
+    rep = dict(o._repair("cache"))
+    assert "kvcache" in rep and rep["kvcache"] == 0.5
+    assert "kvcachebox" in rep and rep["kvcachebox"] == 0.5
+    for bad in ("cache", "cachebox", "cachecache", "xcachecache", "zzcache"):
+        assert bad not in rep, bad
+
+    # Exactly 200 joined matches -> capped at first 48; 201 joined matches -> skipped entirely.
+    def make_joined(n):
+        d = tmp_path / f"j{n}"
+        d.mkdir()
+        items = [f"logs/p{k:03d}/x.log" for k in range(n)] + [f"logs/p{k:03d}cache/x.log" for k in range(n)]
+        cat = [json.dumps({"path": p, "sha": hashlib.sha256(p.encode()).hexdigest(), "size": 5}) for p in items]
+        ns, m = build(cat)
+        write(ns, m, str(d))
+        return Onto(str(d))
+
+    o200 = make_joined(200)
+    r200 = [t for t, w in o200._repair("cache") if w == 0.5]
+    assert len(r200) == 48 and r200[0] == "p000cache" and r200[-1] == "p047cache"
+    o201 = make_joined(201)
+    r201 = [t for t, w in o201._repair("cache") if w == 0.5]
+    assert r201 == []
+
+
+def test_find_bitmask_dedup_and_avoids_per_node_gc_containers(tmp_path, monkeypatch):
+    import gc
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    cat = []
+    # Keep alpha below the 0.3 * N universal-term cutoff so it is scored in multi-word queries.
+    for k in range(300):
+        p = f"logs/c{k:03d}/other/x.log"
+        cat.append(json.dumps({"path": p, "sha": hashlib.sha256(p.encode()).hexdigest(), "size": 10}))
+    for k in range(40):
+        p = f"logs/a{k:03d}/alpha/beta/x.log"
+        cat.append(json.dumps({"path": p, "sha": hashlib.sha256(p.encode()).hexdigest(), "size": 10}))
+    cat.append(json.dumps({"path": "logs/target/alpha/gamma/x.log", "sha": "1" * 64, "size": 10}))
+    nodes, meta = build(cat)
+    write(nodes, meta, str(tmp_path))
+    o = Onto(str(tmp_path))
+
+    # Duplicate high-weight term (from repair + exact) must deduplicate in coordination, not double-count.
+    orig_parse = o._parse
+    try:
+        o._parse = lambda _t: ([("alpha", 1.0), ("gamma", 1.0)], ["alpha", "gamma"])
+        res_single = {r["id"]: r["score"] for r in o.find("alpha gamma", limit=20)}
+        o._parse = lambda _t: ([("alpha", 1.0), ("alpha", 1.0), ("gamma", 1.0)], ["alpha", "gamma"])
+        res_dup = {r["id"]: r["score"] for r in o.find("alpha gamma", limit=20)}
+    finally:
+        o._parse = orig_parse
+    assert "logs/target/alpha/gamma" in res_dup and "logs/a000/alpha" in res_dup
+    expected_ratio = (2.0 * (0.4 + 0.6 * (1 / 3) ** 2)) / (0.4 + 0.6 * (1 / 2) ** 2)
+    actual_ratio = res_dup["logs/a000/alpha"] / res_single["logs/a000/alpha"]
+    assert abs(actual_ratio - expected_ratio) < 1e-3, (actual_ratio, expected_ratio)
+
+    # find() must not allocate a per-node set() container (which caused gen-2 GC pauses on large ontologies).
+    # Only the ~120 matched-node shortlist tuples + 10 result cards are tracked (~157), vs ~280+ with defaultdict(set).
+    gc.collect()
+    gc.disable()
+    try:
+        before = gc.get_count()[0]
+        r = o.find("alpha beta", limit=10)
+        delta = gc.get_count()[0] - before
+    finally:
+        gc.enable()
+    assert len(r) == 10 and delta < 200, delta

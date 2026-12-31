@@ -255,6 +255,10 @@ def test_find_bitmask_dedup_and_avoids_per_node_gc_containers(tmp_path, monkeypa
     # Duplicate high-weight term (from repair + exact) must deduplicate in coordination, not double-count.
     orig_parse = o._parse
     try:
+        o._parse = lambda _t: ([("alpha", 1.0)], ["alpha", "gamma"])
+        res_a = {r["id"]: r["score"] for r in o.find("alpha gamma", limit=200)}
+        o._parse = lambda _t: ([("gamma", 1.0)], ["alpha", "gamma"])
+        res_g = {r["id"]: r["score"] for r in o.find("alpha gamma", limit=200)}
         o._parse = lambda _t: ([("alpha", 1.0), ("gamma", 1.0)], ["alpha", "gamma"])
         res_single = {r["id"]: r["score"] for r in o.find("alpha gamma", limit=20)}
         o._parse = lambda _t: ([("alpha", 1.0), ("alpha", 1.0), ("gamma", 1.0)], ["alpha", "gamma"])
@@ -265,6 +269,13 @@ def test_find_bitmask_dedup_and_avoids_per_node_gc_containers(tmp_path, monkeypa
     expected_ratio = (2.0 * (0.4 + 0.6 * (1 / 3) ** 2)) / (0.4 + 0.6 * (1 / 2) ** 2)
     actual_ratio = res_dup["logs/a000/alpha"] / res_single["logs/a000/alpha"]
     assert abs(actual_ratio - expected_ratio) < 1e-3, (actual_ratio, expected_ratio)
+    # Mixed multi-term node (matches both alpha and gamma): bitmask OR keeps cov=2/3 (not 1/3 as bitmask + would).
+    want_target = (2.0 * res_a["logs/target/alpha/gamma"] + res_g["logs/target/alpha/gamma"]) * (0.4 + 0.6 * (2 / 3) ** 2)
+    got_target = res_dup["logs/target/alpha/gamma"]
+    assert abs(got_target - want_target) < 1e-2, (got_target, want_target)
+
+    # limit > 40 must not be truncated by the 40-item minimum shortlist floor.
+    assert len(o.find("other", limit=50)) == 50
 
     # find() must not allocate a per-node set() container (which caused gen-2 GC pauses on large ontologies).
     # Only the ~120 matched-node shortlist tuples + 10 result cards are tracked (~157), vs ~280+ with defaultdict(set).

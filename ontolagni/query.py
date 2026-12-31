@@ -1,6 +1,6 @@
 """Query the ontology. Loads one small JSONL; everything in-memory; no network."""
 from __future__ import annotations
-import difflib, gc, hashlib, json, math, os, pickle, re
+import difflib, gc, hashlib, heapq, json, math, os, pickle, re
 from bisect import bisect_left
 from collections import defaultdict
 
@@ -260,8 +260,26 @@ class Onto:
             if len(w) >= 5:
                 cands = [v for L in range(len(w) - 2, len(w) + 3) for v in self._by_len().get((w[0], L), ())]
                 out += [(c, 1.0) for c in difflib.get_close_matches(w, cands, n=2, cutoff=0.84) if c != w]
-        inside = [v for v in self._vocab if w in v and not v.startswith(w) and v != w and self._joined(v, w)]
-        if 0 < len(inside) <= 200:  # a word inside a few ids; skip near-universal fragments
+        blob = getattr(self, "_vblob", None)
+        if blob is None:
+            blob = "\n".join(self._vocab) + "\n"
+            self._vblob = blob
+        inv = self._inv
+        inside = []
+        lw = len(w)
+        pos = blob.find(w)
+        while pos != -1:
+            le = blob.find("\n", pos)
+            ls = blob.rfind("\n", None, pos) + 1
+            if pos - ls >= 2 and blob[ls:pos] in inv:
+                right = blob[pos + lw:le]
+                if not right or (len(right) >= 2 and right in inv):
+                    if len(inside) == 200:
+                        inside = []
+                        break
+                    inside.append(blob[ls:le])
+            pos = blob.find(w, le)
+        if inside:  # a word inside a few ids; skip near-universal fragments
             out += [(v, 0.5) for v in inside[:48]]
         return out
 
@@ -283,45 +301,66 @@ class Onto:
             self._bylen = b
         return b
 
+    def _prefix_post(self, pfx: str):
+        inv = self._inv
+        agg: dict[str, float] = {}
+        n = 0
+        for k in self._prefix_terms(pfx):
+            ps = inv[k]
+            n += len(ps)
+            for i, c in ps:
+                agg[i] = agg.get(i, 0.0) + c
+        return list(agg.items()), n
+
     def find(self, text: str = "", kind=None, model=None, chip=None, campaign=None, depth=None, limit=10):
         q_raw = text.strip().lower()
         terms, words = self._parse(text)
         N = len(self.nodes)
-        scores: dict[str, float] = defaultdict(float)
-        hit_terms: dict[str, set] = defaultdict(set)
+        scores: dict[str, float] = {}
+        scores_get = scores.get
+        hit_cnt: dict[str, int] = {}
+        hit_get = hit_cnt.get
+        seen_hit: set[str] = set()
         want_kind = {ROOT_WORDS[w] for w in words if w in ROOT_WORDS}
         nterms = 0
         multi = len(words) > 1
+        inv = self._inv
         for term, weight in terms:
             if term.startswith("~"):
-                post, tw = [(i, c) for k in self._prefix_terms(term[1:]) for i, c in self._inv[k]], weight
+                post, plen = self._prefix_post(term[1:])
+                tw = weight
             else:
-                post, tw = self._inv.get(term), weight
-                if not post and len(term) >= 3 and weight >= 1.0:  # agents type partial ids
-                    post = [(i, c) for k in self._prefix_terms(term) for i, c in self._inv[k]]
+                post, tw = inv.get(term), weight
+                if not post:
+                    if len(term) < 3 or weight < 1.0:
+                        continue
+                    post, plen = self._prefix_post(term)
                     tw = weight * 0.7
+                else:
+                    plen = len(post)
             if not post:
                 continue
             if weight >= 1.0:
                 nterms += 1
-            if len(post) > 0.3 * N and multi:
+            if plen > 0.3 * N and multi:
                 continue  # near-universal term: ~zero idf, but scanning it costs O(N)
-            idf = math.log(1 + (N - len(post) + .5) / (len(post) + .5))
+            idf = math.log(1 + (N - plen + .5) / (plen + .5))
             k = tw * idf
-            if weight >= 1.0:
+            if weight >= 1.0 and term not in seen_hit:
+                seen_hit.add(term)
                 for i, c in post:
-                    scores[i] += k * c
-                    hit_terms[i].add(term)
+                    scores[i] = scores_get(i, 0.0) + k * c
+                    hit_cnt[i] = hit_get(i, 0) + 1
             else:
                 for i, c in post:
-                    scores[i] += k * c
+                    scores[i] = scores_get(i, 0.0) + k * c
         pool = scores if (terms or q_raw) else {i: 0.0 for i in self.nodes}
-        if not terms and not q_raw:
-            pool = {i: 0.0 for i in self.nodes}
         out = []
         inv_nterms = 1.0 / max(nterms, 1)
+        nodes = self.nodes
+        sz = self._sz
         for i, s in pool.items():
-            n = self.nodes[i]
+            n = nodes[i]
             if kind and n.get("kind") != kind: continue
             if model and n.get("model") != model: continue
             if chip and n.get("chip") != chip: continue
@@ -329,15 +368,14 @@ class Onto:
             if depth and n["depth"] != depth: continue
             if not depth and n["depth"] == 1: continue  # roots are navigation, not answers
             if s > 0:
-                cov = len(hit_terms[i]) * inv_nterms
-                s *= (0.4 + 0.6 * cov * cov) * self._sz[i]  # coordination (explain the whole query) x size sanity
+                cov = hit_get(i, 0) * inv_nterms
+                s *= (0.4 + 0.6 * cov * cov) * sz[i]  # coordination (explain the whole query) x size sanity
                 if want_kind and n.get("kind") in want_kind:
                     s *= 1.3
                 if n.get("kind") == "ops":
                     s *= 1.6  # ops pages are the curated "how/where is X" answers: they beat a raw path match
             out.append((-s, n["depth"], i))
-        out.sort()
-        out = out[:max(limit, 40)]
+        out = heapq.nsmallest(max(limit, 40), out)
         if words or "/" in q_raw:  # exact-id / full-path-coverage boosts, only for the shortlist
             qp = q_raw.strip("/")
             nw = len(words)

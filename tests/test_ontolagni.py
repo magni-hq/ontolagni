@@ -198,3 +198,131 @@ def test_corrupt_cache_rebuilds_and_restores_gc(tmp_path, monkeypatch):
     o = Onto(str(tmp_path))
     assert gc.isenabled() is True
     assert sorted(o.nodes) == ["logs", "logs/a"]  # rebuilt from ontology.jsonl
+
+
+def _build_onto(tmp_path, paths):
+    lines = [json.dumps({"path": p, "sha": hashlib.sha256(p.encode()).hexdigest(), "size": 10, "meta": {}})
+             for p in paths]
+    nodes, meta = build(lines)
+    write(nodes, meta, str(tmp_path))
+    return Onto(str(tmp_path))
+
+
+def test_repair_vblob_matches_joined_edges_and_200_cap(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    o = _build_onto(tmp_path / "edge", [
+        "logs/kv/a.log", "logs/opt/a.log", "logs/x/a.log", "logs/zz/a.log", "logs/cache/a.log",
+        "logs/kvcache/a.log", "logs/kvcacheopt/a.log", "logs/kvcachezz/a.log", "logs/zzcache/a.log",
+        "logs/cachekv/a.log", "logs/cachekvcache/a.log",
+        "logs/xcache/a.log", "logs/kvcachex/a.log",
+        "logs/unkcache/a.log", "logs/kvcacheunk/a.log",
+    ])
+    got = o._repair("cache")
+    assert got == [("kvcache", 0.5), ("kvcacheopt", 0.5), ("kvcachezz", 0.5), ("zzcache", 0.5)]
+    blob = o._vblob
+    assert o._repair("cache") == got
+    assert o._vblob is blob
+
+    p200 = ["logs/cache/a.log"] + [f"logs/p{i:03d}/a.log" for i in range(200)] + [
+        f"logs/p{i:03d}cache/a.log" for i in range(200)
+    ]
+    o200 = _build_onto(tmp_path / "cap200", p200)
+    r200 = o200._repair("cache")
+    assert r200 == [(f"p{i:03d}cache", 0.5) for i in range(48)]
+
+    o201 = _build_onto(tmp_path / "cap201", p200 + ["logs/p200/a.log", "logs/p200cache/a.log"])
+    assert o201._repair("cache") == []
+
+
+def test_find_dedup_hit_count_prefix_post_and_top_k(tmp_path, monkeypatch):
+    import math
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    # 1) Compound repair ("kvcache") yields ("kv", 1.0) + ("cache", 1.0), duplicating query word "kv":
+    #    hit_cnt must count "kv" once (set semantics), matching exact reference math.
+    paths = [
+        "logs/kv/a.log", "logs/kv/b.log", "logs/kv/c.log",
+        "logs/cache/a.log", "logs/cache/b.log", "logs/cache/c.log",
+        "logs/kv-only/a.log", "logs/kv-cache-both/a.log",
+        "logs/deepalpha-deepbeta/a.log", "logs/deepgamma/a.log",
+        "logs/20261001/a.log", "logs/20261002/a.log", "logs/20261001-20261002/a.log",
+    ] + [f"logs/filler{i:02d}/a.log" for i in range(45)]
+    o = _build_onto(tmp_path, paths)
+
+    # Exact reference computation for a query (mirrors pre-optimization set-based hit_terms + full sort)
+    def ref_find(q, limit=10):
+        terms, words = o._parse(q)
+        N = len(o.nodes)
+        sc = {}; ht = {}
+        nterms = 0; multi = len(words) > 1
+        want_kind = {k for w in words for k in ({"logs": "logs", "log": "logs"}.get(w), ) if k}
+        for term, w in terms:
+            if term.startswith("~"):
+                post, tw = [(i, c) for k in o._prefix_terms(term[1:]) for i, c in o._inv[k]], w
+            else:
+                post, tw = o._inv.get(term), w
+                if not post and len(term) >= 3 and w >= 1.0:
+                    post = [(i, c) for k in o._prefix_terms(term) for i, c in o._inv[k]]
+                    tw = w * 0.7
+            if not post: continue
+            if w >= 1.0: nterms += 1
+            if len(post) > 0.3 * N and multi: continue
+            k = tw * math.log(1 + (N - len(post) + 0.5) / (len(post) + 0.5))
+            for i, c in post:
+                sc[i] = sc.get(i, 0.0) + k * c
+                if w >= 1.0:
+                    ht.setdefault(i, set()).add(term)
+        out = []
+        for i, s in sc.items():
+            n = o.nodes[i]
+            if n["depth"] == 1: continue
+            if s > 0:
+                cov = len(ht.get(i, ())) / max(nterms, 1)
+                s *= (0.4 + 0.6 * cov * cov) * o._sz[i]
+                if want_kind and n.get("kind") in want_kind: s *= 1.3
+                if n.get("kind") == "ops": s *= 1.6
+            out.append((-s, n["depth"], i))
+        out.sort()
+        out = out[:max(limit, 40)]
+        nw = len(words)
+        for idx, (ms, d, i) in enumerate(out):
+            s = -ms
+            if nw and nw <= len(o._idt[i]) and all(w in o._idt[i] for w in words):
+                s *= 1.25
+            out[idx] = (-s, d, i)
+        out.sort()
+        return [(i, round(-s, 3)) for s, _, i in out[:limit]]
+
+    for q in ("kvcache kv", "deep logs", "october logs", "filler", "dee", "xx kv"):
+        got = [(r["id"], r["score"]) for r in o.find(q, limit=10)]
+        assert got == ref_find(q, limit=10), (q, got, ref_find(q, limit=10))
+    assert any("deep" in r["id"] for r in o.find("dee", limit=10))
+    assert any("kv" in r["id"] for r in o.find("xx kv", limit=10))
+
+    # Boundary: plen == 0.3 * N in a multi-word query must NOT be skipped (strictly > 0.3 * N).
+    # 1 root ("logs") + 9 depth-2 nodes = 10 nodes; "tag" in 3 nodes -> plen=3 == 0.3*10.
+    bpaths = [f"logs/tag{i}/a.log" for i in range(3)] + [f"logs/other{i}/a.log" for i in range(6)]
+    ob = _build_onto(tmp_path / "b30", bpaths)
+    assert len(ob.nodes) == 10 and len(ob._inv["tag"]) == 3
+    res_b = ob.find("tag other0", limit=10)
+    assert any("tag0" in r["id"] for r in res_b)
+
+    # Boundary: shortlist size max(limit, 40) boosts rank #40 (idx 39) into top 5, but NOT rank #41 (idx 40).
+    sl_lines = []
+    for k in range(39):
+        for fn in range(5):
+            p = f"logs/m{k:02d}/f{fn}.log"
+            sl_lines.append(json.dumps({"path": p, "sha": hashlib.sha256(p.encode()).hexdigest(), "size": 10, "meta": {}}))
+    for name in ("z39-alpha", "z40-alpha"):
+        p = f"logs/{name}/x.log"
+        sl_lines.append(json.dumps({"path": p, "sha": hashlib.sha256(p.encode()).hexdigest(), "size": 10, "meta": {}}))
+    nodes_s, meta_s = build(sl_lines)
+    for n in nodes_s:
+        if n["id"].startswith("logs/m"):
+            n["topic"] = "alpha"
+            n["summary"] = "alpha"
+        elif n["id"].startswith("logs/z"):
+            n["summary"] = "pad " * 12
+    write(nodes_s, meta_s, str(tmp_path / "sl40"))
+    os4 = Onto(str(tmp_path / "sl40"))
+    ids4 = [r["id"] for r in os4.find("alpha", limit=5)]
+    assert "logs/z39-alpha" in ids4 and "logs/z40-alpha" not in ids4, ids4
